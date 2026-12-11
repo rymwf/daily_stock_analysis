@@ -1,0 +1,9 @@
+{
+  "name": "dsa-daily-trigger",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-05-09",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["16 8 * * MON-FRI"] },
+  "observability": { "enabled": true }
+}

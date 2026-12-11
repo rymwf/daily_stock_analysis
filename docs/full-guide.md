@@ -232,7 +232,7 @@ daily_stock_analysis/
 
 ### 5. 完成！
 
-默认每个工作日 **18:00（北京时间）** 自动执行。
+默认计划在每个工作日 **16:16（北京时间）** 触发。若 GitHub 经常延迟，可按[部署指南](DEPLOY.md#可选的-cloudflare-定时触发)接入 Cloudflare，保留 GitHub 定时备用并按计划时段去重。
 
 ---
 
@@ -928,12 +928,12 @@ python main.py --portfolio ibkr
 
 ### GitHub Actions 定时
 
-编辑 `.github/workflows/00-daily-analysis.yml`:
+编辑 `.github/workflows/00-daily-analysis.yml`。已接入 Cloudflare 时请同步修改 `scripts/cloudflare/wrangler.json` 的 UTC 时分并重新部署，保留 `MON-FRI`。手动运行时请将 `scheduled_for` 留空。
 
 ```yaml
 schedule:
   # UTC 时间，北京时间 = UTC + 8
-  - cron: '0 10 * * 1-5'   # 周一到周五 18:00（北京时间）
+  - cron: '16 8 * * 1-5'   # 周一到周五 16:16（北京时间）
 ```
 
 常用时间对照：
@@ -943,6 +943,7 @@ schedule:
 | 09:30 | `'30 1 * * 1-5'` |
 | 12:00 | `'0 4 * * 1-5'` |
 | 15:00 | `'0 7 * * 1-5'` |
+| 16:16 | `'16 8 * * 1-5'` |
 | 18:00 | `'0 10 * * 1-5'` |
 | 21:00 | `'0 13 * * 1-5'` |
 

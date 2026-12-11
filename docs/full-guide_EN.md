@@ -205,7 +205,7 @@ To get started quickly, you need at minimum:
 
 ### 5. Done!
 
-Default schedule: Every weekday at **18:00 (Beijing Time)** automatic execution.
+The default trigger is **16:16 Beijing time** on weekdays. If GitHub schedules frequently run late, the [deployment guide](DEPLOY_EN.md#optional-cloudflare-schedule) covers adding Cloudflare with GitHub as a backup and deduplication per scheduled time.
 
 ---
 
@@ -872,12 +872,12 @@ The `--stocks` override, per-run reload in scheduled mode, skipping stock analys
 
 ### GitHub Actions Schedule
 
-Edit `.github/workflows/00-daily-analysis.yml`:
+Edit `.github/workflows/00-daily-analysis.yml`. If you use Cloudflare, update the UTC hour and minute in `scripts/cloudflare/wrangler.json`, keep `MON-FRI` and redeploy. Leave `scheduled_for` blank for manual runs.
 
 ```yaml
 schedule:
   # UTC time, Beijing time = UTC + 8
-  - cron: '0 10 * * 1-5'   # Monday to Friday 18:00 (Beijing Time)
+  - cron: '16 8 * * 1-5'   # Monday to Friday 16:16 (Beijing Time)
 ```
 
 Common time reference:
@@ -887,6 +887,7 @@ Common time reference:
 | 09:30 | `'30 1 * * 1-5'` |
 | 12:00 | `'0 4 * * 1-5'` |
 | 15:00 | `'0 7 * * 1-5'` |
+| 16:16 | `'16 8 * * 1-5'` |
 | 18:00 | `'0 10 * * 1-5'` |
 | 21:00 | `'0 13 * * 1-5'` |
 

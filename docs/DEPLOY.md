@@ -493,22 +493,42 @@ git push
 
 ### 定时说明
 
-默认配置：**周一到周五，北京时间 18:00** 自动执行
+默认配置：**周一到周五，北京时间 16:16** 自动执行
 
 修改时间：编辑 `.github/workflows/00-daily-analysis.yml` 中的 cron 表达式：
 
 ```yaml
 schedule:
-  - cron: '0 10 * * 1-5'  # UTC 时间，+8 = 北京时间
+  - cron: '16 8 * * 1-5'  # UTC 08:16 = 北京时间 16:16
 ```
 
 常用 cron 示例：
 | 表达式 | 说明 |
 |--------|------|
-| `'0 10 * * 1-5'` | 周一到周五 18:00（北京时间） |
+| `'16 8 * * 1-5'` | 周一到周五 16:16（北京时间） |
 | `'30 7 * * 1-5'` | 周一到周五 15:30（北京时间） |
 | `'0 10 * * *'` | 每天 18:00（北京时间） |
 | `'0 2 * * 1-5'` | 周一到周五 10:00（北京时间） |
+
+### 可选的 Cloudflare 定时触发
+
+如果 GitHub 定时触发经常延迟，可让 [Cloudflare Workers Cron](https://developers.cloudflare.com/workers/configuration/cron-triggers/) 在工作日北京时间 16:16 调用同一个工作流。GitHub 原生定时保留作备用。Worker 只发起完整分析，沿用仓库的交易日检查、模型和通知配置，无需公开 HTTP 地址。16:16 是计划触发时间，分析和推送还需要时间。
+
+1. 确认默认分支的 `00-daily-analysis.yml` 已有 `scheduled_for` 输入，且工作流已启用。创建 [GitHub 细粒度令牌](https://github.com/settings/personal-access-tokens/new)，只选择目标仓库，授予 [Actions 读写权限](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)。
+2. 在仓库根目录使用 Node.js 22.19 或更新版本。替换下方的 `OWNER/REPO` 和默认分支名。首次部署前确认 Cloudflare 账户中没有同名的其他 Worker（`dsa-daily-trigger`）。最后一条命令提示时粘贴令牌，避免把它写入命令、仓库或本地 `.env`。
+
+```sh
+cd scripts/cloudflare
+npx wrangler@4.173.1 login
+npx wrangler@4.173.1 deploy --var "TARGET_REPO:OWNER/REPO" --var "TARGET_REF:main"
+npx wrangler@4.173.1 secret put GH_DISPATCH_TOKEN
+```
+
+3. Cron 变更最多需要约 15 分钟生效。下个工作日在 Worker 日志确认 GitHub 已接受请求，再到 Actions 查看标题为 `Cloudflare YYYY-MM-DDTHH:MMZ` 的运行（UTC）和实际推送日志。令牌到期前重新执行 `secret put`。停用时移除 Worker 的 Cron 触发器并撤销令牌。
+
+两个触发器共用工作流并发组，**按计划时段去重**。每个时段从周一至周五的 16:16 开始，持续到下次计划时间。GitHub 没有提供原定时间时按最近的时段推算。自动任务检查同一分支的运行历史，已有成功记录或失败任务已进入“执行股票分析”时跳过，避免重复发送部分报告。若先前仅在准备环境时失败，另一次触发仍可执行。无法读取历史时检查会报错，请核对日志后用 **Run workflow** 补跑，手动运行保持 `scheduled_for` 为空。
+
+若调整时间，保持两处 UTC 时分一致并重新部署 Worker。当前计划为北京时间 16:16（UTC 08:16），GitHub 使用 `16 8 * * 1-5`，`scripts/cloudflare/wrangler.json` 使用 `16 8 * * MON-FRI`（Cloudflare 的数字 1 表示周日）。
 
 ### 修改自选股
 
@@ -524,7 +544,7 @@ git push
 ### 常见问题
 
 **Q: 为什么定时任务没有执行？**
-A: GitHub Actions 定时任务可能有 5-15 分钟延迟，且仅在仓库有活动时才触发。长时间无 commit 可能导致 workflow 被禁用。
+A: [GitHub 定时事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) 在高负载时可能延迟或丢失。公开仓库连续 60 天无活动时会自动停用定时工作流。先在 Actions 检查是否启用、是否有新运行，再检查交易日和通知日志。
 
 **Q: 如何查看历史报告？**
 A: Actions → 选择运行记录 → Artifacts → 下载 `analysis-reports-xxx`

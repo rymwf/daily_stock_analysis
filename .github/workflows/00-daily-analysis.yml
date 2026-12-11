@@ -1,9 +1,10 @@
 name: 每日股票分析
+run-name: ${{ inputs.scheduled_for && format('Cloudflare {0}', inputs.scheduled_for) || github.workflow }}
 
 on:
-  # 定时触发 - 每天北京时间 18:00 (UTC 10:00)
+  # 周一到周五北京时间 16:16，部署 Worker 后保留为备用触发器
   schedule:
-    - cron: '0 10 * * 1-5'     # 周一到周五，UTC 10:00 = 北京时间 18:00
+    - cron: '16 8 * * 1-5'     # 周一到周五，UTC 08:16 = 北京时间 16:16
   
   # 手动触发
   workflow_dispatch:
@@ -22,6 +23,14 @@ on:
         required: false
         default: false
         type: boolean
+      scheduled_for:
+        description: 'Cloudflare 定时专用（UTC 时间，手动运行请留空）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
 
 # 并发控制：同一时间只运行一个分析任务
 concurrency:
@@ -38,29 +47,41 @@ jobs:
     timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
     
     steps:
-      - name: 随机延迟（避免固定时间访问）
-        run: sleep $((RANDOM % 60))  # 随机延迟0-60秒启动
-      
       - name: 检出代码
         uses: actions/checkout@v5
-      
+
+      - name: 检查定时分析是否已完成
+        id: schedule
+        if: github.event_name == 'schedule' || inputs.scheduled_for != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_daily_schedule.py
+
+      - name: 随机延迟（避免固定时间访问）
+        if: steps.schedule.outputs.skip != 'true'
+        run: sleep $((RANDOM % 60))  # 随机延迟0-59秒启动
+
       - name: 设置 Python 环境
+        if: steps.schedule.outputs.skip != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       
       - name: 安装依赖
+        if: steps.schedule.outputs.skip != 'true'
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
           python -c "import futu; print('✅ futu SDK import OK')"
       
       - name: 创建必要目录
+        if: steps.schedule.outputs.skip != 'true'
         run: |
           mkdir -p data logs reports
       
       - name: 执行股票分析
+        if: steps.schedule.outputs.skip != 'true'
         env:
           # ==========================================
           # AI 配置
@@ -605,7 +626,7 @@ jobs:
       
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.schedule.outcome != 'failure' && steps.schedule.outputs.skip != 'true'
         with:
           name: analysis-reports-${{ github.run_number }}
           path: |
@@ -614,7 +635,7 @@ jobs:
           retention-days: 30
       
       - name: 显示运行结果
-        if: always()
+        if: always() && steps.schedule.outcome != 'failure' && steps.schedule.outputs.skip != 'true'
         run: |
           echo ""
           echo "=========================================="

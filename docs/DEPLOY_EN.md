@@ -449,22 +449,42 @@ git push
 
 ### Schedule Details
 
-Default configuration: **Monday to Friday, 18:00 Beijing Time** auto-execution
+Default configuration: **Monday to Friday, 16:16 Beijing Time** auto-execution
 
 Modify time: Edit cron expression in `.github/workflows/00-daily-analysis.yml`:
 
 ```yaml
 schedule:
-  - cron: '0 10 * * 1-5'  # UTC time, +8 = Beijing time
+  - cron: '16 8 * * 1-5'  # UTC 08:16 = Beijing time 16:16
 ```
 
 Common cron examples:
 | Expression | Description |
 |--------|------|
-| `'0 10 * * 1-5'` | Mon-Fri 18:00 (Beijing) |
+| `'16 8 * * 1-5'` | Mon-Fri 16:16 (Beijing) |
 | `'30 7 * * 1-5'` | Mon-Fri 15:30 (Beijing) |
 | `'0 10 * * *'` | Daily 18:00 (Beijing) |
 | `'0 2 * * 1-5'` | Mon-Fri 10:00 (Beijing) |
+
+### Optional Cloudflare schedule
+
+If GitHub schedules frequently run late, [Cloudflare Workers Cron](https://developers.cloudflare.com/workers/configuration/cron-triggers/) can dispatch the same workflow at 16:16 Beijing time on weekdays. The GitHub schedule remains a backup. The Worker starts a full analysis using the repository's trading-day checks, models and notifications. It exposes no public HTTP endpoint. Allow time after 16:16 for analysis and delivery.
+
+1. Confirm that `00-daily-analysis.yml` is enabled on the default branch and accepts `scheduled_for`. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) limited to the target repository with [Actions read and write permission](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event).
+2. Start in the repository root with Node.js 22.19 or newer. Substitute your `OWNER/REPO` and default branch below. Check that the Cloudflare account has no unrelated Worker named `dsa-daily-trigger` before the first deployment. Paste the token at the last command's prompt. Keep it out of command lines, the repository and local `.env` files.
+
+```sh
+cd scripts/cloudflare
+npx wrangler@4.173.1 login
+npx wrangler@4.173.1 deploy --var "TARGET_REPO:OWNER/REPO" --var "TARGET_REF:main"
+npx wrangler@4.173.1 secret put GH_DISPATCH_TOKEN
+```
+
+3. Cron changes can take up to 15 minutes to propagate. On the next weekday, confirm GitHub accepted the request in the Worker logs, then check the Actions run titled `Cloudflare YYYY-MM-DDTHH:MMZ` (UTC) and its delivery logs. Repeat `secret put` before the token expires. To return to GitHub scheduling alone, remove the Worker's Cron trigger and revoke the token.
+
+Both triggers use the same workflow concurrency group. Each slot runs from 16:16 on a weekday until 16:16 on the next weekday. For native GitHub events without the intended timestamp, the workflow infers the latest slot. It checks the same branch for a successful automatic run or one that already started the analysis step (`执行股票分析`), which may have sent partial reports. A failure during setup still allows the other trigger to proceed. If history is unavailable, the check fails. Review the logs before retrying with **Run workflow** and leave `scheduled_for` blank for manual runs.
+
+For a different time, change both UTC times and redeploy the Worker. Deduplication covers one weekday schedule. The current schedule is 16:16 Beijing time (08:16 UTC). GitHub uses `16 8 * * 1-5`, while `scripts/cloudflare/wrangler.json` uses `16 8 * * MON-FRI` because Cloudflare numbers Sunday as 1.
 
 ### Modify Watchlist
 
@@ -480,7 +500,7 @@ git push
 ### FAQ
 
 **Q: Why isn't the scheduled task running?**
-A: GitHub Actions scheduled tasks may have 5-15 minute delays, and only trigger when repo has activity. Long periods without commits may cause workflow to be disabled.
+A: [GitHub scheduled events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) can be delayed or dropped under load. GitHub disables scheduled workflows in public repositories after 60 days of inactivity. Check workflow status and recent runs in Actions, then inspect the trading-day and delivery logs.
 
 **Q: How to view historical reports?**
 A: Actions → Select run record → Artifacts → Download `analysis-reports-xxx`
