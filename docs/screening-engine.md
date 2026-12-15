@@ -1,5 +1,7 @@
 # 选股引擎
 
+选择策略时，可先阅读 [选股策略优缺点与使用指南](screening-strategies.md)，对照 10 个内置策略的适用行情、筛选条件和常见误判。
+
 DSA 将选股能力作为主项目的一部分维护。实现参考 [AlphaSift](https://github.com/ZhuLinsen/alphasift) 提交 [`9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf`](https://github.com/ZhuLinsen/alphasift/commit/9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf)，并按 Apache License 2.0 修改和分发。衍生文件保留来源头，许可证位于 `src/services/screening/LICENSE`，第三方声明见根目录 `THIRD_PARTY_NOTICES.md`。
 
 ## 代码边界
