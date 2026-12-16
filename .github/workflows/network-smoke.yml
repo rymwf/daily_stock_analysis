@@ -35,6 +35,20 @@ jobs:
           uv pip install --system -r requirements.txt
           uv pip install --system pytest
 
+      - name: Check a-stock-data and A-share feeds (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          status=0
+          python -u -m scripts.check_cn_intelligence > cn-intelligence.log 2>&1 || status=$?
+          echo '### A-share intelligence' >> "$GITHUB_STEP_SUMMARY"
+          # Keep remote code diffs in the artifact, outside runner workflow commands.
+          awk '/^(OK|REVIEW|FAIL) / {print "- " $0}' cn-intelligence.log | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::A-share intelligence needs review. See cn-intelligence.log in the smoke logs."
+            exit "$status"
+          fi
+
       - name: 🌐 Run pytest network smoke (non-blocking)
         continue-on-error: true
         run: |
@@ -54,6 +68,7 @@ jobs:
           retention-days: 7
           name: network-smoke-logs-${{ github.run_number }}
           path: |
+            cn-intelligence.log
             pytest-network.log
             quick-smoke.log
           if-no-files-found: ignore

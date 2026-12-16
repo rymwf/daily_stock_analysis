@@ -104,7 +104,7 @@ PRs that only change ordinary `docs/**`, non-governance Markdown, or `LICENSE` k
 
 `./scripts/test.sh code` and `./scripts/test.sh yfinance` remain available and run the same pytest cases as offline CI. Install the test dependencies from `.github/requirements-ci.txt` first.
 
-Separately, the repository also has a non-blocking `network-smoke` workflow in `.github/workflows/network-smoke.yml`, but it is only triggered by `schedule` and `workflow_dispatch`, not by pull requests.
+The non-blocking `network-smoke` workflow runs on a schedule or by manual dispatch. It checks [A-share feeds and upstream examples](intelligence-sources.md) with `python -m scripts.check_cn_intelligence`, runs network tests and performs a quick smoke test. Review the job summary and the archived `cn-intelligence.log` for changes.
 
 **Running checks locally:**
 

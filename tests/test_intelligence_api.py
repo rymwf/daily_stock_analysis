@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -73,6 +74,29 @@ class IntelligenceApiTestCase(unittest.TestCase):
         body = list_resp.json()
         self.assertEqual(body["total"], 1)
         self.assertEqual(body["items"][0]["url"], "https://news.example.com/market-event")
+
+    def test_cn_template_fetch_and_sector_query_include_labels(self) -> None:
+        root = "/api/v1/intelligence"
+        response = self.client.post(f"{root}/sources/templates/cls-market-news", json={"enabled": True})
+        self.assertEqual(response.status_code, 200)
+        source = response.json()
+        upstream = self._mock_response()
+        upstream.url = source["url"]
+        upstream.iter_content.return_value = [json.dumps({"data": {"roll_data": [
+            {"id": 123, "ctime": 1781760000, "title": "芯片产能",
+             "subjects": [{"subject_name": "半导体芯片"}], "stock_list": [{"StockID": "sh688981"}]},
+        ]}}).encode()]
+        with patch("src.services.intelligence_service.requests.get", return_value=upstream):
+            fetch = self.client.post(f"{root}/sources/{source['id']}/fetch")
+        self.assertEqual(fetch.status_code, 200)
+        self.assertEqual(fetch.json()["saved_count"], 2)
+        query = self.client.get(f"{root}/items", params={"scope_type": "sector", "scope_value": "半导体", "market": "cn"})
+        self.assertEqual(query.status_code, 200)
+        self.assertEqual(query.json()["total"], 1)
+        for item in (query.json()["items"][0], fetch.json()["sample_items"][0]):
+            self.assertEqual(item["industry_tags"], ["半导体芯片"])
+            self.assertEqual(item["symbols"], ["688981"])
+            self.assertTrue(item["published_at"].endswith("+08:00"))
 
     def test_rejects_private_source_url(self) -> None:
         resp = self.client.post("/api/v1/intelligence/sources", json={"name": "bad", "url": "http://localhost/rss.xml", "scope_type": "market"})

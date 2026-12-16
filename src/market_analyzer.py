@@ -2920,6 +2920,7 @@ Market conditions can change quickly. The data above is for reference only and d
         """Merge local persisted market intelligence and search news with bounded prompt/payload slot preservation."""
         search_news = list(news or [])
         merged_local = []
+        seen_titles = {SearchService._dedup_title_key(self._get_news_field(item, "title")) for item in search_news}
         seen_urls = {
             self._get_news_field(item, "url")
             for item in search_news
@@ -2939,9 +2940,11 @@ Market conditions can change quickly. The data above is for reference only and d
                 if not isinstance(item, dict):
                     continue
                 url = str(item.get("url") or "")
-                if url and url in seen_urls:
+                title_key = SearchService._dedup_title_key(item.get("title"))
+                if (url and url in seen_urls) or (title_key and title_key in seen_titles):
                     continue
                 seen_urls.add(url)
+                seen_titles.add(title_key)
                 merged_local.append({
                     "title": item.get("title") or "未命名资讯",
                     "snippet": item.get("summary") or "",

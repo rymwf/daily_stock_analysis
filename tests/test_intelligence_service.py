@@ -20,6 +20,7 @@ import requests
 
 from src.config import Config
 from src.repositories.intelligence_repo import IntelligenceRepository
+from src.services.cn_intelligence import ENDPOINTS
 from src.services.intelligence_service import IntelligenceService, IntelligenceServiceError
 from src.storage import DatabaseManager, IntelligenceItem, INTELLIGENCE_ITEM_NULL_SCOPE_VALUE
 
@@ -45,6 +46,31 @@ NEWSNOW_FIXTURE = {
             "extra": {"hover": "Fallback summary."},
         },
     ],
+}
+
+
+CN_FEEDS = {
+    "cls": {"errno": 0, "data": {"roll_data": [
+        {"id": 100, "ctime": 1781760000, "title": "<b>芯片扩产</b>", "content": "晶圆厂公告",
+         "subjects": [{"subject_name": "半导体芯片"}], "plate_list": [{"name": "半导体"}],
+         "stock_list": [{"StockID": "sh688981"}, {"StockID": "sh000001"}, {"StockID": "000001.SH"}]},
+        {"id": 101, "ctime": 1781760000, "title": "广告", "is_ad": 1},
+    ]}},
+    "wscn": {"code": 20000, "data": {"items": [
+        {"uri": "/livenews/201", "display_time": 1781760000, "title": "", "content_text": "供需变化",
+         "related_themes": [{"title": "储能概念"}]},
+        {"uri": "/livenews/202", "display_time": 1781760000, "content_text": "市场简讯"},
+        {"uri": "https://[invalid", "display_time": 1781760000, "content_text": "错误链接"},
+    ]}},
+    "eastmoney": {"data": {"fastNewsList": [
+        {"code": "20260618301", "title": "产业链进展", "showTime": "2026-06-18 10:20:30",
+         "stockList": ["0.300027", "1.688981", "90.BK0486", "105.AMZN", "1.000001", "0.300027"]},
+    ]}},
+    "eastmoney_reports": {"data": [
+        {"infoCode": "AP401", "title": "行业周报", "publishDate": "2026-06-18 00:00:00.000",
+         "industryName": "证券Ⅱ", "orgSName": "研究所", "emRatingName": "增持"},
+        {"infoCode": "AP402", "title": "失效条目", "industryName": "银行", "publishDate": "bad"},
+    ]},
 }
 
 
@@ -351,6 +377,113 @@ class IntelligenceServiceTestCase(unittest.TestCase):
         self.assertEqual(result["sample_items"][0]["source"], "newsnow-cls")
         self.assertEqual(result["sample_items"][0]["summary"], "Capital market hot topic from NewsNow.")
 
+    def _mock_default_feed(self, url, **_kwargs):
+        for provider, endpoint in ENDPOINTS.items():
+            if url == endpoint:
+                return self._mock_json_response(CN_FEEDS[provider], url)
+        if "/api/s?id=" in url:
+            return self._mock_json_response(source_url=url)
+        return self._mock_response(source_url=url)
+
+    def test_cn_snapshots_preserve_labels_and_deduplicate_scopes(self) -> None:
+        expectations = [
+            ("cls-market-news", "cls", "rn", ["半导体"], ["688981"]),
+            ("wscn-market-news", "wscn", "limit", ["储能"], []),
+            ("eastmoney-market-news", "eastmoney", "pageSize", ["BK0486"], ["300027", "688981"]),
+            ("eastmoney-industry-reports", "eastmoney_reports", "pageSize", ["证券"], []),
+        ]
+        for template, provider, size_key, sectors, symbols in expectations:
+            with self.subTest(template=template):
+                source = self.service.create_source_from_template(template)
+                self.assertEqual(source["source_type"], provider)
+                with patch("src.services.intelligence_service.requests.get", side_effect=self._mock_default_feed) as get:
+                    dry_run = self.service.fetch_source(source["id"], dry_run=True)
+                    self.assertEqual(dry_run["saved_count"], 0)
+                    first = self.service.fetch_source(source["id"])
+                    self.assertEqual(self.service.fetch_source(source["id"])["saved_count"], 0)
+                request = get.call_args.kwargs
+                self.assertEqual(int(request["params"][size_key]), 50)
+                self.assertFalse(request["allow_redirects"])
+                self.assertEqual(request["timeout"], 3)
+                self.assertEqual(first["fetched_count"], 2 if provider == "wscn" else 1)
+                self.assertEqual(first["saved_count"], len(sectors) + len(symbols) + int(provider == "wscn"))
+                sample = first["sample_items"][0]
+                self.assertEqual(sample["symbols"], symbols)
+                for scope, values in (("sector", sectors), ("symbol", symbols)):
+                    rows = self.service.list_items(scope_type=scope, market="cn")["items"]
+                    self.assertCountEqual([r["scope_value"] for r in rows if r["source_id"] == source["id"]], values)
+                if provider == "cls":
+                    self.assertEqual(sample["industry_tags"], ["半导体芯片", "半导体"])
+                    self.assertEqual(sample["title"], "芯片扩产")
+                    self.assertEqual(sample["url"], "https://www.cls.cn/detail/100")
+                elif provider == "wscn":
+                    self.assertEqual(request["params"]["channel"], "a-stock-channel")
+                    self.assertEqual(sample["title"], "供需变化")
+                    self.assertEqual(sample["url"], "https://wallstreetcn.com/livenews/201")
+                elif provider == "eastmoney":
+                    self.assertEqual(sample["url"], "https://finance.eastmoney.com/a/20260618301.html")
+                    self.assertEqual(sample["published_at"], "2026-06-18T10:20:30+08:00")
+                else:
+                    self.assertEqual(request["params"]["qType"], 1)
+                    self.assertEqual(sample["summary"], "证券Ⅱ · 研究所 · 增持")
+                    self.assertTrue(sample["url"].endswith("zw_industry.jshtml?infocode=AP401"))
+                    self.assertEqual(sample["published_at"], "2026-06-18T00:00:00+08:00")
+                    rows, _ = self.service.repo.list_items(scope_type="sector", scope_value="证券")
+                    self.assertEqual(rows[0].published_at, datetime(2026, 6, 17, 16))
+        market = self.service.list_items(scope_type="market")
+        self.assertEqual([item["title"] for item in market["items"]], ["市场简讯"])
+
+    def test_cn_feed_size_limit_and_invalid_response_handling(self) -> None:
+        source = self.service.create_source_from_template("wscn-market-news")
+        self.service.config.news_intel_max_items_per_source = 150
+        with patch("src.services.intelligence_service.requests.get", side_effect=[
+            self._mock_json_response({"data": {"items": []}}, source["url"]),
+            self._mock_json_response({"data": {}}, source["url"]),
+            self._mock_json_response({"data": {"items": [{"title": "无链接"}]}}, source["url"]),
+        ]) as get:
+            self.assertEqual(self.service.fetch_source(source["id"])["fetched_count"], 0)
+            self.assertEqual(get.call_args.kwargs["params"]["limit"], 100)
+            with self.assertRaisesRegex(IntelligenceServiceError, "Missing article list"):
+                self.service.fetch_source(source["id"])
+            with self.assertRaisesRegex(IntelligenceServiceError, "No usable articles"):
+                self.service.fetch_source(source["id"])
+
+    def test_refetch_updates_article_scopes_without_removing_previous_pages(self) -> None:
+        source = self.service.create_source_from_template("wscn-market-news")
+        updated = {"data": {"items": [
+            {"uri": "/livenews/202", "display_time": 1781760000, "content_text": "补充行业",
+             "related_themes": [{"title": "电力"}]},
+        ]}}
+        with patch("src.services.intelligence_service.requests.get", side_effect=[
+            self._mock_json_response(CN_FEEDS["wscn"], source["url"]),
+            self._mock_json_response(updated, source["url"]),
+        ]):
+            self.service.fetch_source(source["id"])
+            self.service.fetch_source(source["id"])
+        self.assertEqual(self.service.list_items(scope_type="market")["total"], 0)
+        self.assertCountEqual(
+            [(r["scope_value"], r["title"]) for r in self.service.list_items()["items"]],
+            [("电力", "补充行业"), ("储能", "供需变化")],
+        )
+
+    def test_cn_invalid_feed_is_isolated_and_templates_use_fixed_endpoints(self) -> None:
+        for invalid in ({"url": "https://example.com/"}, {"market": "hk"}, {"scope_type": "sector", "scope_value": "银行"}):
+            with self.assertRaises(IntelligenceServiceError):
+                self.service.create_source_from_template("cls-market-news", invalid)
+        bad = self.service.create_source_from_template("cls-market-news")
+        self.service.create_source_from_template("eastmoney-industry-reports")
+
+        def fake_get(url, **kwargs):
+            if url == bad["url"]:
+                return self._mock_json_response({"errno": 1, "data": {"roll_data": []}}, url)
+            return self._mock_default_feed(url, **kwargs)
+
+        with patch("src.services.intelligence_service.requests.get", side_effect=fake_get):
+            result = self.service.fetch_enabled_sources()
+        self.assertEqual(result["saved_count"], 1)
+        self.assertEqual([r["source_id"] for r in result["results"] if not r["ok"]], [bad["id"]])
+        self.assertEqual(self.service.repo.get_source(bad["id"]).last_status, "failed")
+
     def test_create_default_sources_is_idempotent(self) -> None:
         first = self.service.create_default_sources({"enabled": False})
         second = self.service.create_default_sources({"enabled": False})
@@ -394,16 +527,12 @@ class IntelligenceServiceTestCase(unittest.TestCase):
     def test_refresh_auto_sources_bootstraps_enabled_defaults_and_fetches(self) -> None:
         self.service.config.news_intel_auto_fetch_enabled = True
 
-        def fake_get(url, **_kwargs):
-            if "newsnow" in url:
-                return self._mock_json_response(source_url=url)
-            return self._mock_response(source_url=url)
-
-        with patch("src.services.intelligence_service.requests.get", side_effect=fake_get):
+        with patch("src.services.intelligence_service.requests.get", side_effect=self._mock_default_feed):
             result = self.service.refresh_auto_sources(force=True)
 
         self.assertTrue(result["ok"])
         self.assertFalse(result["skipped"])
+        self.assertTrue(all(r["ok"] for r in result["fetch"]["results"]))
         self.assertGreaterEqual(result["bootstrap"]["created_count"], 8)
         self.assertGreater(result["saved_count"], 0)
         sources = self.service.list_sources(enabled=True)
@@ -415,12 +544,7 @@ class IntelligenceServiceTestCase(unittest.TestCase):
         created = self.service.create_default_sources()
         self.assertGreaterEqual(created["created_count"], 8)
 
-        def fake_get(url, **_kwargs):
-            if "newsnow" in url:
-                return self._mock_json_response(source_url=url)
-            return self._mock_response(source_url=url)
-
-        with patch("src.services.intelligence_service.requests.get", side_effect=fake_get):
+        with patch("src.services.intelligence_service.requests.get", side_effect=self._mock_default_feed):
             result = self.service.refresh_auto_sources(force=True)
 
         self.assertEqual(result["bootstrap"]["created_count"], 0)
@@ -430,12 +554,7 @@ class IntelligenceServiceTestCase(unittest.TestCase):
     def test_refresh_auto_sources_uses_cooldown_after_success(self) -> None:
         self.service.config.news_intel_auto_fetch_enabled = True
 
-        def fake_get(url, **_kwargs):
-            if "newsnow" in url:
-                return self._mock_json_response(source_url=url)
-            return self._mock_response(source_url=url)
-
-        with patch("src.services.intelligence_service.requests.get", side_effect=fake_get):
+        with patch("src.services.intelligence_service.requests.get", side_effect=self._mock_default_feed):
             first = self.service.refresh_auto_sources(force=True)
         with patch("src.services.intelligence_service.requests.get") as mock_get:
             second = self.service.refresh_auto_sources()

@@ -84,6 +84,7 @@ from src.cross_asset_context_prompt import format_cross_asset_context_prompt_sec
 from src.schemas.cross_asset_context import CrossAssetContext
 from src.services.social_sentiment_service import SocialSentimentService
 from src.services.intelligence_service import IntelligenceService
+from src.services.cn_intelligence import sector_key
 from src.services.market_hotspot_service import MarketHotspotService
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
@@ -441,6 +442,26 @@ def _symbol_scope_lookup_values(code: str, market: str) -> List[str]:
         add_case_variants(f"SS.{normalized}")
         add_case_variants(f"{normalized}.SS")
     return values
+
+
+def _intelligence_sector_keys(context: Optional[Dict[str, Any]]) -> List[str]:
+    """Reuse membership only. Rankings on their own do not establish membership."""
+    if not isinstance(context, dict):
+        return []
+    boards = context.get("belong_boards")
+    values = [context.get("industry")]
+    for board in boards if isinstance(boards, list) else []:
+        if isinstance(board, dict):
+            if board.get("type") in ("地域", "地区", "region"):
+                continue
+            values.extend([board.get("name"), board.get("code")])
+        elif isinstance(board, str):
+            values.append(board)
+    keys = []
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            keys.extend((value.strip(), sector_key(value)))
+    return list(dict.fromkeys(keys))[:128]
 
 
 class StockAnalysisPipeline:
@@ -1019,6 +1040,8 @@ class StockAnalysisPipeline:
                 code=code,
                 stock_name=stock_name,
                 market=market or "cn",
+                fundamental_context=fundamental_context,
+                is_index=is_index,
             )
             news_result_count: Optional[int] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
@@ -2045,6 +2068,8 @@ class StockAnalysisPipeline:
                 code=code,
                 stock_name=stock_name,
                 market=("cn" if is_index else get_market_for_stock(normalize_stock_code(code)) or "cn"),
+                fundamental_context=fundamental_context,
+                is_index=is_index,
             )
             if persisted_intelligence_context:
                 existing = initial_context.get("news_context")
@@ -3925,6 +3950,8 @@ class StockAnalysisPipeline:
         stock_name: str,
         market: str,
         limit: int = 6,
+        fundamental_context: Optional[Dict[str, Any]] = None,
+        is_index: bool = False,
     ) -> Optional[str]:
         """Load locally persisted intelligence as fail-open evidence context."""
         try:
@@ -3933,19 +3960,28 @@ class StockAnalysisPipeline:
             days = max(1, int(self.config.get_effective_news_window_days() or 1))
             collected: list[Dict[str, Any]] = []
             seen_urls: set[str] = set()
-            symbol_filters = [
-                {"scope_type": "symbol", "scope_value": scope_value, "market": market}
-                for scope_value in _symbol_scope_lookup_values(code, market)
-            ]
-            for filters in symbol_filters + [{"scope_type": "market", "market": market}]:
-                payload = service.list_items(published_days=days, page=1, page_size=limit, **filters)
+            seen_titles: set[str] = set()
+            filters = []
+            if not is_index:
+                filters.append({"scope_type": "symbol", "scope_values": _symbol_scope_lookup_values(code, market)})
+                if market == "cn":
+                    sectors = _intelligence_sector_keys(fundamental_context)
+                    if sectors:
+                        filters.append({"scope_type": "sector", "scope_values": sectors})
+            filters.append({"scope_type": "market"})
+            for scope in filters:
+                payload = service.list_items(
+                    market=market, published_days=days, page=1, page_size=limit * 3, **scope,
+                )
                 for item in payload.get("items", []):
                     if not isinstance(item, dict):
                         continue
                     url = str(item.get("url") or "")
-                    if url in seen_urls:
+                    title_key = SearchService._dedup_title_key(item.get("title"))
+                    if url in seen_urls or (title_key and title_key in seen_titles):
                         continue
                     seen_urls.add(url)
+                    seen_titles.add(title_key)
                     collected.append(item)
                     if len(collected) >= limit:
                         break
@@ -3961,8 +3997,10 @@ class StockAnalysisPipeline:
                 published = str(item.get("published_at") or "").strip()
                 url = str(item.get("url") or "").strip()
                 meta = " / ".join(part for part in (source, published) if part)
+                if item.get("scope_type") == "sector":
+                    meta = f"行业或题材：{item['scope_value']} / {meta}"
                 lines.append(f"{idx}. {title}" + (f"（{meta}）" if meta else ""))
-                if summary:
+                if summary and summary != title:
                     lines.append(f"   摘要：{summary[:220]}")
                 if url and not url.startswith("no-url:intel:"):
                     lines.append(f"   来源：{url}")

@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from xml.etree import ElementTree as ET
@@ -23,10 +24,11 @@ from sqlalchemy.exc import IntegrityError
 from src.config import Config, get_config
 from src.repositories.intelligence_repo import IntelligenceRepository
 from src.storage import IntelligenceSource, INTELLIGENCE_ITEM_NULL_SCOPE_VALUE
+from src.services import cn_intelligence
 from src.services.run_diagnostics import sanitize_diagnostic_text
 
 logger = logging.getLogger(__name__)
-_ALLOWED_SOURCE_TYPES = {"rss", "atom", "newsnow"}
+_ALLOWED_SOURCE_TYPES = {"rss", "atom", "newsnow", *cn_intelligence.ENDPOINTS}
 _ALLOWED_SCOPE_TYPES = {"symbol", "market", "sector"}
 _ALLOWED_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au", "global"}
 _PRIVATE_HOSTNAMES = {"localhost", "localhost.localdomain"}
@@ -133,8 +135,13 @@ class IntelligenceService:
         repository: Optional[IntelligenceRepository] = None,
         config: Optional[Config] = None,
     ):
-        self.repo = repository or IntelligenceRepository()
+        self._repository = repository
         self.config = config or get_config()
+
+    @cached_property
+    def repo(self) -> IntelligenceRepository:
+        """Read-only feed probes must not initialize or migrate an application database."""
+        return self._repository or IntelligenceRepository()
 
     @classmethod
     def reset_auto_fetch_state(cls) -> None:
@@ -246,7 +253,7 @@ class IntelligenceService:
             "ok": True,
             "source": self._redact_source_fields(fields),
             "fetched_count": len(entries),
-            "sample_items": [self._feed_entry_to_dict(entry) for entry in entries[:5]],
+            "sample_items": [self._feed_entry_to_dict(entry, fields["source_type"]) for entry in entries[:5]],
         }
 
     def fetch_source(self, source_id: int, *, dry_run: bool = False) -> Dict[str, Any]:
@@ -258,8 +265,14 @@ class IntelligenceService:
         now = datetime.now()
         try:
             entries = self._fetch_feed_entries(self._source_to_fields(source), limit=self.config.news_intel_max_items_per_source)
-            item_fields = [self._entry_to_item_fields(entry, source, now) for entry in entries]
-            saved = 0 if dry_run else self.repo.upsert_items(item_fields)
+            item_fields = [
+                fields
+                for entry in entries
+                for fields in self._entry_to_item_fields(entry, source, now)
+            ]
+            saved = 0 if dry_run else self.repo.upsert_items(
+                item_fields, sync_scopes=source.source_type in cn_intelligence.ENDPOINTS,
+            )
             deleted = 0 if dry_run else self.repo.apply_retention(self.config.news_intel_retention_days)
             if not dry_run:
                 self.repo.update_source_status(source.id, status="success", error=None, fetched_at=now)
@@ -270,7 +283,7 @@ class IntelligenceService:
                 "saved_count": saved,
                 "retention_deleted": deleted,
                 "dry_run": dry_run,
-                "sample_items": [self._feed_entry_to_dict(entry) for entry in entries[:5]],
+                "sample_items": [self._feed_entry_to_dict(entry, source.source_type) for entry in entries[:5]],
             }
         except Exception as exc:
             error = self._sanitize_error(exc)
@@ -372,6 +385,9 @@ class IntelligenceService:
             raise IntelligenceServiceError("source url is required")
         if source_type not in _ALLOWED_SOURCE_TYPES:
             raise IntelligenceServiceError(f"unsupported source_type: {source_type}")
+        if source_type in cn_intelligence.ENDPOINTS:
+            if url != cn_intelligence.ENDPOINTS[source_type] or market != "cn" or scope_type != "market" or scope_value:
+                raise IntelligenceServiceError("A-share feeds require the built-in URL and cn market scope")
         if scope_type not in _ALLOWED_SCOPE_TYPES:
             raise IntelligenceServiceError(f"unsupported scope_type: {scope_type}")
         if scope_type in {"symbol", "sector"} and not scope_value:
@@ -440,8 +456,8 @@ class IntelligenceService:
         )
 
     def _fetch_feed_entries(self, fields: Dict[str, Any], *, limit: int) -> List[FeedEntry]:
-        if fields["source_type"] == "newsnow":
-            return self._fetch_newsnow_entries(fields, limit=limit)
+        if fields["source_type"] == "newsnow" or fields["source_type"] in cn_intelligence.ENDPOINTS:
+            return self._fetch_json_entries(fields, limit=limit)
 
         timeout = max(1, min(float(self.config.news_intel_fetch_timeout_sec), 30.0))
         headers = {"User-Agent": "daily-stock-analysis-intel/1.0"}
@@ -497,7 +513,14 @@ class IntelligenceService:
             if response is not None:
                 response.close()
 
-    def _fetch_newsnow_entries(self, fields: Dict[str, Any], *, limit: int) -> List[FeedEntry]:
+    def _fetch_json_entries(self, fields: Dict[str, Any], *, limit: int) -> List[FeedEntry]:
+        payload = self._fetch_json_payload(fields, limit=limit)
+        provider = fields["source_type"]
+        if provider in cn_intelligence.ENDPOINTS:
+            return self._parse_cn_entries(provider, payload, fields["name"], limit)
+        return self._parse_newsnow_payload(payload, source_name=fields["name"], limit=limit)
+
+    def _fetch_json_payload(self, fields: Dict[str, Any], *, limit: int) -> Any:
         timeout = max(1, min(float(self.config.news_intel_fetch_timeout_sec), 30.0))
         headers = {
             "User-Agent": (
@@ -506,6 +529,13 @@ class IntelligenceService:
             ),
             "Accept": "application/json",
         }
+        provider = fields["source_type"]
+        label = "NewsNow" if provider == "newsnow" else provider
+        kwargs = {}
+        if provider in cn_intelligence.ENDPOINTS:
+            if fields["url"] != cn_intelligence.ENDPOINTS[provider]:
+                raise IntelligenceServiceError("Unexpected A-share feed URL")
+            kwargs["params"], headers["Referer"] = cn_intelligence.request_params(provider, limit)
         self._validate_url(fields["url"])
         response = None
         try:
@@ -515,19 +545,19 @@ class IntelligenceService:
                 headers=headers,
                 allow_redirects=False,
                 stream=True,
+                **kwargs,
             )
             status_code = int(getattr(response, "status_code", 200))
             if status_code in _REDIRECT_STATUS_CODES:
-                raise IntelligenceServiceError("NewsNow API redirects are not followed")
+                raise IntelligenceServiceError(f"{label} API redirects are not followed")
             response.raise_for_status()
             self._validate_url(response.url or fields["url"])
 
             content = self._read_limited_response(response)
             try:
-                payload = json.loads(content.decode("utf-8"))
+                return json.loads(content.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise IntelligenceServiceError(f"invalid NewsNow JSON response: {exc}") from exc
-            return self._parse_newsnow_payload(payload, source_name=fields["name"], limit=limit)
+                raise IntelligenceServiceError(f"invalid {label} JSON response: {exc}") from exc
         except IntelligenceServiceError:
             raise
         except Exception as exc:
@@ -536,7 +566,36 @@ class IntelligenceService:
             if response is not None:
                 response.close()
 
-    def _read_limited_response(self, response: requests.Response) -> bytes:
+    def _parse_cn_entries(self, provider: str, payload: Any, source_name: str, limit: int) -> List[FeedEntry]:
+        try:
+            rows = cn_intelligence.articles(provider, payload)
+        except ValueError as exc:
+            raise IntelligenceServiceError(f"Invalid {provider} response: {exc}") from exc
+        entries = []
+        for row in rows[:min(limit, 100)]:
+            if not isinstance(row, dict):
+                continue
+            try:
+                fields = cn_intelligence.parse_article(provider, row)
+                if not fields:
+                    continue
+                if not isinstance(fields["published_at"], datetime):
+                    fields["published_at"] = self._parse_datetime_or_timestamp(fields["published_at"])
+                if fields["published_at"] is None:
+                    continue
+                entry = self._build_entry(source_name=source_name, **fields)
+            except (ValueError, OverflowError):
+                # A malformed URI or out-of-range timestamp only invalidates its own row.
+                logger.debug("Skipping malformed article from %s", provider)
+                continue
+            if entry:
+                entries.append(entry)
+        if rows and not entries:
+            raise IntelligenceServiceError(f"No usable articles in {provider} response")
+        return entries
+
+    @staticmethod
+    def _read_limited_response(response: requests.Response) -> bytes:
         if hasattr(response, "iter_content") and callable(response.iter_content):
             chunks = []
             total = 0
@@ -651,7 +710,10 @@ class IntelligenceService:
             self._parse_datetime(self._text(node, "published") or self._text(node, "updated")),
         )
 
-    def _build_entry(self, title: str, summary: str, url: str, source_name: str, published_at: Optional[datetime]) -> Optional[FeedEntry]:
+    def _build_entry(
+        self, title: str, summary: str, url: str, source_name: str,
+        published_at: Optional[datetime], raw_payload: Optional[Dict[str, Any]] = None,
+    ) -> Optional[FeedEntry]:
         title = self._clean_text(title)[:300]
         summary = self._clean_text(summary)[:2000]
         url = url.strip()
@@ -666,10 +728,10 @@ class IntelligenceService:
         else:
             digest = hashlib.sha256(f"{source_name}|{title}|{published_at}".encode("utf-8")).hexdigest()[:24]
             url_key = f"no-url:intel:{digest}"
-        return FeedEntry(title or url_key, summary, url_key, source_name, published_at, {"source": source_name})
+        return FeedEntry(title or url_key, summary, url_key, source_name, published_at, raw_payload or {"source": source_name})
 
-    def _entry_to_item_fields(self, entry: FeedEntry, source: IntelligenceSource, now: datetime) -> Dict[str, Any]:
-        return {
+    def _entry_to_item_fields(self, entry: FeedEntry, source: IntelligenceSource, now: datetime) -> List[Dict[str, Any]]:
+        fields = {
             "source_id": source.id,
             "source_name": source.name,
             "source_type": source.source_type,
@@ -684,6 +746,14 @@ class IntelligenceService:
             "market": source.market,
             "raw_payload": json.dumps(entry.raw_payload, ensure_ascii=False),
         }
+        if source.source_type not in cn_intelligence.ENDPOINTS:
+            return [fields]
+        # Use the existing per-source, URL and scope index. A tagged article should
+        # never appear as generic market evidence for unrelated companies.
+        sectors = dict.fromkeys(cn_intelligence.sector_key(tag) for tag in entry.raw_payload["industry_tags"])
+        scopes = [("sector", tag) for tag in sectors if tag]
+        scopes.extend(("symbol", code) for code in entry.raw_payload["symbols"])
+        return [dict(fields, scope_type=kind, scope_value=value) for kind, value in scopes] or [fields]
 
     @staticmethod
     def _source_to_fields(source: IntelligenceSource) -> Dict[str, Any]:
@@ -719,7 +789,10 @@ class IntelligenceService:
 
     @staticmethod
     def _item_to_dict(item: Any) -> Dict[str, Any]:
+        labels = json.loads(item.raw_payload) if item.source_type in cn_intelligence.ENDPOINTS and item.raw_payload else {}
         return {
+            "industry_tags": labels.get("industry_tags", []),
+            "symbols": labels.get("symbols", []),
             "id": item.id,
             "source_id": item.source_id,
             "source_name": item.source_name,
@@ -728,7 +801,7 @@ class IntelligenceService:
             "summary": item.summary,
             "url": item.url,
             "source": item.source,
-            "published_at": IntelligenceService._iso(item.published_at),
+            "published_at": IntelligenceService._published_iso(item.published_at, item.source_type),
             "fetched_at": IntelligenceService._iso(item.fetched_at),
             "scope_type": item.scope_type,
             "scope_value": None if (
@@ -738,13 +811,21 @@ class IntelligenceService:
         }
 
     @staticmethod
-    def _feed_entry_to_dict(entry: FeedEntry) -> Dict[str, Any]:
+    def _published_iso(value: Optional[datetime], source_type: str) -> Optional[str]:
+        if source_type in cn_intelligence.ENDPOINTS:
+            return cn_intelligence.published_iso(value)
+        return IntelligenceService._iso(value)
+
+    @staticmethod
+    def _feed_entry_to_dict(entry: FeedEntry, source_type: str) -> Dict[str, Any]:
         return {
+            "industry_tags": entry.raw_payload.get("industry_tags", []),
+            "symbols": entry.raw_payload.get("symbols", []),
             "title": entry.title,
             "summary": entry.summary,
             "url": entry.url,
             "source": entry.source,
-            "published_at": IntelligenceService._iso(entry.published_at),
+            "published_at": IntelligenceService._published_iso(entry.published_at, source_type),
         }
 
     @staticmethod
@@ -803,6 +884,7 @@ class IntelligenceService:
 
     def _builtin_source_templates(self) -> List[Dict[str, Any]]:
         templates = [dict(template) for template in _BUILTIN_SOURCE_TEMPLATES]
+        templates.extend(dict(item, scope_type="market") for item in cn_intelligence.CN_NEWS_TEMPLATES)
         for item in _NEWSNOW_DEFAULT_SOURCE_DEFS:
             templates.append({
                 "template_id": item["template_id"],

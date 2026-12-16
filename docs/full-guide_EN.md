@@ -353,6 +353,7 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 | `BOCHA_API_KEYS` | Bocha Search API Key (Chinese optimized) | Optional |
 | `BRAVE_API_KEYS` | Brave Search API Key (US stocks optimized) | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search (structured results) | Optional |
+| `NEWS_INTEL_AUTO_FETCH_ENABLED` | Enable and refresh all built-in feeds before analysis, including CLS, Wallstreetcn, Eastmoney news and industry reports. Refreshes have a 60-minute cooldown per process. Use the [feed API](intelligence-sources.md) to fetch selected sources manually. | Default `false` |
 | `SOCIAL_SENTIMENT_API_KEY` | Stock Sentiment API Key (Reddit / X / Polymarket, US stocks optional) | Optional |
 | `SOCIAL_SENTIMENT_API_URL` | Stock Sentiment API endpoint (default `https://api.adanos.org`) | Optional |
 | `SEARXNG_BASE_URLS` | SearXNG self-hosted instances (quota-free fallback, enable format: json in settings.yml); when empty, `searx.space` discovery is used only if public instances are explicitly enabled | Optional |

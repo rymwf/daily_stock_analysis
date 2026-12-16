@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import and_, delete, desc, func, or_, select
@@ -105,8 +105,9 @@ class IntelligenceRepository:
             row.updated_at = datetime.now()
             session.commit()
 
-    def upsert_items(self, items: Iterable[Dict[str, Any]]) -> int:
+    def upsert_items(self, items: Iterable[Dict[str, Any]], *, sync_scopes: bool = False) -> int:
         saved = 0
+        current_scopes = {}
         with self.db.get_session() as session:
             for fields in items:
                 url = (fields.get("url") or "").strip()
@@ -117,6 +118,10 @@ class IntelligenceRepository:
                 scope_value = self._normalize_scope_value(item_fields.get("scope_value"))
                 item_fields["scope_value"] = scope_value
                 source_id = item_fields.get("source_id")
+                if sync_scopes and source_id is not None:
+                    group = (source_id, item_fields["market"])
+                    by_url = current_scopes.setdefault(group, {})
+                    by_url.setdefault(url, set()).add((item_fields["scope_type"], scope_value))
                 conditions = [
                     IntelligenceItem.url == url,
                     IntelligenceItem.source_type == (item_fields.get("source_type") or "rss"),
@@ -133,6 +138,8 @@ class IntelligenceRepository:
                     select(IntelligenceItem).where(and_(*conditions)).limit(1)
                 ).scalar_one_or_none()
                 if existing is not None:
+                    if sync_scopes:
+                        existing.title = title
                     existing.summary = item_fields.get("summary") or existing.summary
                     existing.source = item_fields.get("source") or existing.source
                     existing.published_at = item_fields.get("published_at") or existing.published_at
@@ -146,6 +153,17 @@ class IntelligenceRepository:
                     saved += 1
                 except IntegrityError:
                     continue
+            # Providers can add or correct tags after publication. Only reconcile
+            # articles present in this snapshot, never older pages or other feeds.
+            for (source_id, market), by_url in current_scopes.items():
+                rows = session.scalars(select(IntelligenceItem).where(
+                    IntelligenceItem.source_id == source_id,
+                    IntelligenceItem.market == market,
+                    IntelligenceItem.url.in_(list(by_url)),
+                ))
+                for row in rows:
+                    if (row.scope_type, row.scope_value) not in by_url[row.url]:
+                        session.delete(row)
             session.commit()
         return saved
 
@@ -154,6 +172,7 @@ class IntelligenceRepository:
         *,
         scope_type: Optional[str] = None,
         scope_value: Optional[str] = None,
+        scope_values: Optional[List[str]] = None,
         market: Optional[str] = None,
         query: Optional[str] = None,
         days: Optional[int] = None,
@@ -164,6 +183,11 @@ class IntelligenceRepository:
         conditions = []
         if scope_type:
             conditions.append(IntelligenceItem.scope_type == scope_type)
+        if scope_values is not None:
+            if scope_type == "symbol":
+                conditions.append(func.lower(IntelligenceItem.scope_value).in_({v.lower() for v in scope_values}))
+            else:
+                conditions.append(IntelligenceItem.scope_value.in_(scope_values))
         if scope_value:
             normalized_scope = self._normalize_scope_value(scope_value)
             if scope_type == "symbol":
@@ -178,7 +202,8 @@ class IntelligenceRepository:
         if days is not None:
             conditions.append(IntelligenceItem.fetched_at >= datetime.now() - timedelta(days=max(1, int(days))))
         if published_days is not None:
-            published_cutoff = datetime.now() - timedelta(days=max(1, int(published_days)))
+            # Feed timestamps are stored as naive UTC, independently of the host timezone.
+            published_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=max(1, int(published_days)))
             conditions.append(IntelligenceItem.published_at >= published_cutoff)
         where_clause = and_(*conditions) if conditions else True
         safe_page = max(1, int(page))

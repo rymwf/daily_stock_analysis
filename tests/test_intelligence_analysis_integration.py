@@ -7,7 +7,7 @@ from dataclasses import replace
 import os
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from src.config import Config, get_config
@@ -74,6 +74,51 @@ class PersistedIntelligenceAnalysisIntegrationTestCase(unittest.TestCase):
         self.assertIn("本地资讯证据池", context)
         self.assertIn("Company wins major AI order", context)
         self.assertIn("https://news.example.com/symbol", context)
+
+    def test_cn_sector_membership_and_deduplication_in_local_evidence(self) -> None:
+        pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.config = replace(self.config, news_intel_auto_fetch_enabled=False)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        days = pipeline.config.get_effective_news_window_days()
+        repo = IntelligenceRepository()
+        repo.upsert_items([
+            {"market": "cn", "scope_type": "sector", "scope_value": scope, "source_type": "rss",
+             "source_name": source, "title": title, "url": f"https://news.example.com/{path}",
+             "published_at": now - age, "fetched_at": datetime.now()}
+            for source, scope, title, path, age in [
+                ("one", "白酒", "行业销量回升", "sales", timedelta(hours=1)),
+                ("two", "白酒", "行业销量回升！", "sales2", timedelta(hours=2)),
+                ("one", "BK1234", "另一个标题", "sales", timedelta(hours=3)),
+                ("one", "BK1234", "板块资金动态", "funds", timedelta(days=days, minutes=-30)),
+                ("one", "白酒", "过期资讯", "old", timedelta(days=days, minutes=30)),
+                ("one", "银行", "无关行业", "bank", timedelta()),
+                ("one", "贵州", "地域资讯", "area", timedelta()),
+            ]
+        ])
+        boards = {"belong_boards": [{"name": "白酒板块", "code": "BK1234"}, {"name": "贵州", "type": "地域"}]}
+        load = pipeline._load_persisted_intelligence_context
+        text = load(code="600519", stock_name="贵州茅台", market="cn", fundamental_context=boards)
+        self.assertIn("行业或题材：白酒", text)
+        self.assertEqual(text.count("行业销量回升"), 1)
+        self.assertIn("板块资金动态", text)
+        self.assertLess(text.index("Company wins"), text.index("行业销量回升"))
+        self.assertLess(text.index("板块资金动态"), text.index("Policy support"))
+        for unwanted in ("另一个标题", "地域资讯", "无关行业", "过期资讯"):
+            self.assertNotIn(unwanted, text)
+        peer = load(code="000858", stock_name="五粮液", market="cn", fundamental_context={"industry": "白酒"})
+        self.assertIn("行业销量回升", peer)
+        self.assertNotIn("Company wins", peer)
+        self.assertNotIn("板块资金动态", peer)
+        index = load(code="600519", stock_name="指数", market="cn", fundamental_context=boards, is_index=True)
+        self.assertIn("Policy support", index)
+        self.assertNotIn("Company wins", index)
+        self.assertNotIn("行业销量回升", index)
+        self.assertIsNone(load(code="AAPL", stock_name="Apple", market="us", fundamental_context=boards))
+
+    def test_market_merge_keeps_search_article_when_local_title_matches(self) -> None:
+        analyzer = MarketAnalyzer(config=replace(self.config, news_intel_auto_fetch_enabled=False), region="cn")
+        search = [{"title": "Policy support lifts market sentiment!", "url": "https://news.example.com/search"}]
+        self.assertEqual(analyzer._merge_persisted_market_intelligence(search), search)
 
     def test_pipeline_refreshes_auto_sources_before_loading_local_intelligence(self) -> None:
         self.config.news_intel_auto_fetch_enabled = True
