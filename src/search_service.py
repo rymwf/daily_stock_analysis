@@ -4246,7 +4246,7 @@ class SearchService:
             return cached
 
         try:
-            remaining = deadline - time.monotonic()
+            remaining = min(wait_seconds, deadline - time.monotonic())
             if remaining <= 0:
                 raise TimeoutError("题材新闻搜索等待超过调用截止时间")
             response = _call_topic_news_in_subprocess(

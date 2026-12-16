@@ -1631,8 +1631,3 @@ instructions: |
             )
         assert res_after["analysis_skills"] == []
         assert queue_after.get_task(res_after["submitted"][0]["task_id"]).skills is None
-
-
-
-
-
