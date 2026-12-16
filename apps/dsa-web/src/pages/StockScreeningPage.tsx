@@ -43,6 +43,7 @@ import {
 } from '../api/screening';
 import { getParsedApiError, toApiErrorMessage, type ParsedApiError } from '../api/error';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
+import { ScreeningEvidencePanel } from '../components/screening/ScreeningEvidencePanel';
 import { formatUiText, type UiLanguage } from '../i18n/uiText';
 import { SCREENING_TEXT, screeningText, type ScreeningTextKey } from '../locales/screening';
 import { SCREENING_QUANT_TEXT } from '../locales/screeningQuantText';
@@ -2303,7 +2304,10 @@ const StockScreeningPage: React.FC = () => {
             </div>
           </div>
 
-          {!loading && screenMeta?.snapshotMeta?.asOf ? (
+          {!loading && screenMeta && activeResultMarket === 'cn' ? (
+            <ScreeningEvidencePanel result={screenMeta} language={language} />
+          ) : null}
+          {!loading && activeResultMarket === 'us' && screenMeta?.snapshotMeta?.asOf ? (
             <div className="mt-3 rounded-lg bg-primary/5 px-3 py-2 text-sm font-medium tabular-nums text-foreground">
               {screeningText(language, 'usSnapshotSummary', {
                 source:

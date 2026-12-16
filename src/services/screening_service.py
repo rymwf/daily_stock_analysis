@@ -46,6 +46,8 @@ from src.services.screening.dsa_provider import (
 )
 from src.services.screening.normalize import canonical_ticker_match_key
 from src.services.screening.pipeline import screen as run_screening_pipeline
+from src.services.screening.research import attach_evidence
+from src.services.screening.risk import industry_exposure, industry_key, limit_groups
 from src.services.screening.source_guard import parse_source_timeout_seconds
 from src.services.screening.strategy import list_strategies as load_screening_strategies
 from src.storage import DatabaseManager
@@ -967,6 +969,8 @@ class ScreeningService:
                     "message": f"选股运行 {run_id} 不存在。",
                 },
             )
+        if isinstance(run.get("result"), dict):
+            attach_evidence(run["result"], _resolve_screening_data_dir(resolve_screening_env()))
         return {"enabled": True, **run}
 
     def source_history(self, *, limit: int = 100) -> Dict[str, Any]:
@@ -1297,6 +1301,15 @@ class ScreeningService:
             "正在补充入选股票的新闻与事件",
         )
         selected, dsa_enrichment = _enrich_candidates_with_dsa(selected, candidate_context_cache=candidate_context_cache)
+        snapshot_meta = raw_data.get("snapshot_meta")
+        if market == "cn" and isinstance(snapshot_meta, dict) and "industry_exposure" in snapshot_meta:
+            # Post-rank fundamentals can resolve a previously unknown group into a full one.
+            limit = snapshot_meta.get("industry_limit")
+            if limit:
+                selected = limit_groups(selected, limit, lambda row: industry_key(row.get("industry")))
+                for rank, item in enumerate(selected, 1):
+                    item["rank"] = rank
+            snapshot_meta["industry_exposure"] = industry_exposure([row.get("industry") for row in selected])
         selected = [
             _attach_candidate_explanations(
                 candidate,
@@ -1354,11 +1367,11 @@ class ScreeningService:
             "result_variant_pool_size": raw_data.get("result_variant_pool_size") or 0,
             "result_variant_rotated_slots": raw_data.get("result_variant_rotated_slots") or 0,
         }
-        snapshot_meta = raw_data.get("snapshot_meta")
         if isinstance(snapshot_meta, dict) and snapshot_meta:
             response["snapshot_meta"] = _remove_non_finite_json_values(dict(snapshot_meta))
         if self.db_manager is not None:
             self.db_manager.save_screening_run(response)
+        attach_evidence(response, _resolve_screening_data_dir(resolve_screening_env()))
         return response
 
 
@@ -2073,6 +2086,9 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
     put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config, base_env=base_env))
     screening_data_dir = _resolve_screening_data_dir(base_env)
     put_default("SCREENING_DATA_DIR", str(screening_data_dir))
+    put_default("SCREENING_ARCHIVE_CLOSE", "true")
+    if not base_env.get("INDUSTRY_MAP_FILES"):
+        put_default("INDUSTRY_PROVIDER", "em_datacenter")
     put_default("SCREENING_FALLBACK_SNAPSHOT_PATH", str(screening_data_dir / "snapshot.last_good.json"))
     put_default("SCREENING_DAILY_HISTORY_CACHE_DIR", str(screening_data_dir / "daily_history"))
     put_default("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR", str(screening_data_dir / "industry_provider_cache"))

@@ -2944,6 +2944,18 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             ).scalars().all()
             return [self._screening_run_to_dict(row, include_result=False) for row in rows]
 
+    def screening_evaluation_rows(self, strategy: str):
+        """Yield original A-share signals in creation order, independent of UI pagination."""
+        with self.get_session() as session:
+            statement = (
+                select(ScreeningRun.created_at, ScreeningRun.result_json)
+                .where(ScreeningRun.market == "cn", ScreeningRun.strategy == strategy)
+                .order_by(ScreeningRun.created_at, ScreeningRun.id)
+                .execution_options(yield_per=100)
+            )
+            for created_at, payload in session.execute(statement):
+                yield created_at, json.loads(payload)
+
     def get_screening_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         """Load a completed screening run by its stable run id."""
         normalized_run_id = str(run_id or "").strip()

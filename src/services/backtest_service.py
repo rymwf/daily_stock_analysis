@@ -46,6 +46,14 @@ class BacktestService:
         self.repo = BacktestRepository(self.db)
         self.stock_repo = StockRepository(self.db)
 
+    def evaluate_screening_runs(self, panel, strategy: str, config, **options) -> Dict[str, Any]:
+        """Evaluate saved screening decisions separately from single-stock analysis actions."""
+        from src.services.screening.research import run_research
+
+        return run_research(
+            panel, strategy, config, recorded_rows=self.db.screening_evaluation_rows(strategy), **options,
+        )
+
     def run_backtest(
         self,
         *,

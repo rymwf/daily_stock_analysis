@@ -6,7 +6,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from typing import Callable, TypeVar
+
 from src.services.screening.models import Pick
+from src.services.screening.normalize import safe_text
+
+UNKNOWN_INDUSTRY = "未知"
+_Candidate = TypeVar("_Candidate")
 
 _DEFAULT_RISK_PROFILE = {
     "chase_change_pct": 8.0,
@@ -90,6 +97,7 @@ def apply_portfolio_overlay(
     max_same_sector: int = 1,
     concentration_penalty: float = 4.0,
     profile: dict[str, object] | None = None,
+    industry_only: bool = False,
 ) -> tuple[list[Pick], list[str]]:
     """Penalize repeated LLM sectors so Top N is not only one crowded trade."""
     if not picks:
@@ -100,15 +108,13 @@ def apply_portfolio_overlay(
     penalty_step = max(float(portfolio_profile.get("concentration_penalty", concentration_penalty)), 0.0)
     if portfolio_profile.get("mode") == "hard_cap":
         # Use the snapshot sector first so model-generated aliases cannot bypass the cap.
-        counts: dict[str, int] = {}
-        selected = []
-        for pick in sorted(picks, key=lambda item: item.final_score, reverse=True):
-            sector = str(pick.industry or pick.llm_sector or "").strip().casefold()
-            if sector and counts.get(sector, 0) >= max_same_sector:
-                continue
-            counts[sector] = counts.get(sector, 0) + 1
-            pick.rank = len(selected) + 1
-            selected.append(pick)
+        selected = limit_groups(
+            sorted(picks, key=lambda item: item.final_score, reverse=True), max_same_sector,
+            lambda pick: industry_key(pick.industry) if industry_only
+            else str(pick.industry or pick.llm_sector or "").strip().casefold(),
+        )
+        for rank, pick in enumerate(selected, 1):
+            pick.rank = rank
         removed = len(picks) - len(selected)
         return selected, [f"Sector cap {max_same_sector}: excluded {removed} candidates"] if removed else []
     if penalty_step == 0:
@@ -283,7 +289,41 @@ def _canonical_sector(label: str) -> str:
 
 
 def _pick_sector(pick: Pick) -> str:
-    return pick.llm_sector or pick.industry
+    return safe_text(pick.industry) or pick.llm_sector
+
+
+def limit_groups(items: list[_Candidate], limit: int, key: Callable[[_Candidate], str]) -> list[_Candidate]:
+    """Keep existing rank order. A-share callers explicitly group missing labels."""
+    counts = Counter()
+    selected = []
+    for item in items:
+        group = key(item)
+        if group and counts[group] >= limit:
+            continue
+        counts[group] += 1
+        selected.append(item)
+    return selected
+
+
+def industry_key(label: object) -> str:
+    """Use the same industry groups for final selection and portfolio sizing."""
+    text = safe_text(label)
+    if text.casefold() in {"", "-", "--", "unknown", "未分类", "其他", "无", "未知行业", "暂无", "未披露"}:
+        return UNKNOWN_INDUSTRY
+    return _canonical_sector(text).casefold()
+
+
+def industry_exposure(labels: list[object]) -> dict[str, object]:
+    counts = Counter(industry_key(label) for label in labels)
+    total = len(labels)
+    known = total - counts[UNKNOWN_INDUSTRY]
+    return {
+        "known": known,
+        "total": total,
+        "coverage_pct": round(known * 100 / total, 2) if total else None,
+        "largest_pct": round(max(counts.values()) * 100 / total, 2) if total else None,
+        "counts": dict(counts.most_common()),
+    }
 
 
 def _risk_profile(profile: dict[str, object] | None) -> dict[str, float]:

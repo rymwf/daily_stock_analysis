@@ -333,11 +333,13 @@ class Config:
 
     # Portfolio diversity layer driven by LLM sector/theme risk buckets.
     portfolio_diversity_enabled: bool = True
+    max_per_industry: int = 2
+    archive_close: bool = False
     portfolio_max_same_llm_sector: int = 1
     portfolio_concentration_penalty: float = 4.0
 
     # Evaluation overlay.
-    evaluation_cost_bps: float = 0.0
+    evaluation_cost_bps: float = 11.0
     evaluation_follow_through_pct: float = 3.0
     evaluation_failed_breakout_pct: float = -3.0
     evaluation_price_path_enabled: bool = False
@@ -524,12 +526,14 @@ class Config:
             risk_max_penalty=floating("RISK_MAX_PENALTY", 12.0),
             risk_veto_high=boolean("RISK_VETO_HIGH", False),
             portfolio_diversity_enabled=boolean("PORTFOLIO_DIVERSITY_ENABLED", True),
+            max_per_industry=max(1, integer("SCREENING_MAX_PER_INDUSTRY", 2)),
+            archive_close=boolean("SCREENING_ARCHIVE_CLOSE", False),
             portfolio_max_same_llm_sector=max(
                 1,
                 integer("PORTFOLIO_MAX_SAME_LLM_SECTOR", 1),
             ),
             portfolio_concentration_penalty=floating("PORTFOLIO_CONCENTRATION_PENALTY", 4.0),
-            evaluation_cost_bps=floating("EVALUATION_COST_BPS", 0.0),
+            evaluation_cost_bps=floating("EVALUATION_COST_BPS", 11.0),
             evaluation_follow_through_pct=floating("EVALUATION_FOLLOW_THROUGH_PCT", 3.0),
             evaluation_failed_breakout_pct=floating("EVALUATION_FAILED_BREAKOUT_PCT", -3.0),
             evaluation_price_path_enabled=boolean("EVALUATION_PRICE_PATH_ENABLED", False),

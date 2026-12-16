@@ -31,6 +31,9 @@ SCREENING_ROOT = REPO_ROOT / "src" / "services" / "screening"
 # bundled-engine derivation notice does not apply to these files. Keep
 # this list explicit — anything not listed here is still checked.
 ORIGINAL_SCREENING_FILES = frozenset({
+    "archive.py",
+    "evaluation.py",
+    "research.py",
     "factor_mapping.py",
     "strategies/us_liquid_momentum.yaml",
 })

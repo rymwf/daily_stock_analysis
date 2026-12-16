@@ -14,6 +14,7 @@ from typing import Callable
 import pandas as pd
 
 from src.services.screening.config import Config, screening_runtime_env
+from src.services.screening.archive import archive_snapshot
 from src.services.screening.candidate_context import collect_candidate_context
 from src.services.screening.context import build_llm_context
 from src.services.screening.daily import enrich_daily_features
@@ -38,7 +39,7 @@ from src.services.screening.normalize import (
 )
 from src.services.screening.post_analysis import normalize_post_analyzers, run_post_analyzers
 from src.services.screening.ranker import rank_candidates_with_metadata
-from src.services.screening.risk import apply_portfolio_overlay, apply_risk_overlay
+from src.services.screening.risk import apply_portfolio_overlay, apply_risk_overlay, industry_exposure
 from src.services.screening.scorer import (
     compute_screen_scores,
     factor_score_columns,
@@ -145,6 +146,23 @@ def screen(
         )
 
 
+def screen_historical(
+    strategy: str,
+    snapshot: pd.DataFrame,
+    *,
+    session: date,
+    config: Config,
+    max_output: int,
+    history_fetcher: Callable[..., pd.DataFrame],
+) -> ScreenResult:
+    """Replay a point-in-time cross-section without current data, sampling or remote analyzers."""
+    return _screen_with_config(
+        strategy, config=config, max_output=max_output, use_llm=False, industry_provider="none",
+        industry_map_files=[], post_analyzers=["scorecard"] if "scorecard" in config.post_analyzers else [],
+        daily_history_fetcher=history_fetcher, historical_date=session, snapshot_df=snapshot,
+    )
+
+
 def _screen_with_config(
     strategy: str,
     *,
@@ -171,6 +189,8 @@ def _screen_with_config(
     config: Config,
     progress_callback: Callable[[int, str], None] | None = None,
     daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
+    historical_date: date | None = None,
+    snapshot_df: pd.DataFrame | None = None,
 ) -> ScreenResult:
     if market not in ("cn", "us"):
         raise ValueError(f"Unsupported market: {market!r} (supported: cn, us)")
@@ -190,7 +210,6 @@ def _screen_with_config(
         cache_ttl_seconds=config.snapshot_cache_ttl_seconds,
         market=market,
     )
-    snapshot_df = None
     switched_strategy = False
     if market == "us" and strategy == "us_momentum_quality":
         _emit_progress(progress_callback, 20, "正在扫描美股行业行情")
@@ -247,6 +266,11 @@ def _screen_with_config(
             required_columns=_required_snapshot_columns(snapshot_filters),
             **snapshot_options,
         )
+    elif historical_date:
+        missing = [key for key in _required_snapshot_columns(snapshot_filters)
+                   if key not in snapshot_df or snapshot_df[key].isna().all()]
+        if missing:
+            raise ValueError(f"{historical_date} missing required fields: {', '.join(missing)}")
     effective_industry_map_files = (
         list(industry_map_files)
         if industry_map_files is not None
@@ -281,6 +305,20 @@ def _screen_with_config(
     )
     if switched_strategy:
         snapshot_meta["strategy_fallback"] = strategy
+    industry_limit = None
+    if market == "cn":
+        if effective_portfolio_diversity_enabled:
+            industry_limit = config.max_per_industry
+        if screening.portfolio_profile.get("mode") == "hard_cap":
+            industry_limit = int(screening.portfolio_profile.get("max_same_bucket", 1))
+        snapshot_meta["industry_limit"] = industry_limit
+        snapshot_meta["industry_source"] = snapshot_df.attrs.get("industry_source", snapshot_source)
+        if config.archive_close and historical_date is None:
+            try:
+                snapshot_meta.update(archive_snapshot(snapshot_df, config.data_dir))
+            except (OSError, ValueError, TypeError) as exc:
+                snapshot_meta["archive_status"] = "failed"
+                degradation.append(f"Snapshot archive unavailable: {type(exc).__name__}")
     source_errors = [
         sanitize_diagnostic_text(item)
         for item in snapshot_df.attrs.get("source_errors", [])
@@ -365,7 +403,8 @@ def _screen_with_config(
                 cache_ttl_seconds=config.daily_history_cache_ttl_hours * 3600,
                 max_workers=config.daily_fetch_max_workers,
                 history_fetcher=daily_history_fetcher,
-                max_bar_date=us_max_bar_date,
+                max_bar_date=historical_date or us_max_bar_date,
+                historical=historical_date is not None,
             )
             daily_enriched = True
             daily_errors = [str(item) for item in enriched.attrs.get("daily_errors", [])]
@@ -646,9 +685,14 @@ def _screen_with_config(
     if screening.portfolio_profile.get("mode") == "hard_cap":
         # Apply after post-analysis re-ranking and before rotation, even without an LLM.
         picks, portfolio_concentration_notes = apply_portfolio_overlay(
-            picks, profile=screening.portfolio_profile,
+            picks, profile=screening.portfolio_profile, industry_only=market == "cn",
         )
         effective_portfolio_diversity_enabled = True
+    elif industry_limit:
+        picks, cap_notes = apply_portfolio_overlay(
+            picks, max_same_sector=industry_limit, profile={"mode": "hard_cap"}, industry_only=True,
+        )
+        portfolio_concentration_notes.extend(cap_notes)
 
     # Apply selection variant after post-analyzers to ensure rotation respects
     # final_score adjustments made by L3 analyzers (e.g. scorecard/dsa).
@@ -663,6 +707,11 @@ def _screen_with_config(
         analyzer_names=analyzer_names,
     )
     picks = selection_variant.picks
+    if market == "cn":
+        exposure = industry_exposure([pick.industry for pick in picks])
+        snapshot_meta["industry_exposure"] = exposure
+        if exposure["known"] != exposure["total"]:
+            portfolio_concentration_notes.append("Missing industries grouped as unknown. Diversification unverified.")
     _emit_progress(progress_callback, 88, "选股核心流程完成")
 
     return ScreenResult(

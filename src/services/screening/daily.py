@@ -92,6 +92,7 @@ def enrich_daily_features(
     max_workers: int | None = None,
     history_fetcher: Callable[..., pd.DataFrame] | None = None,
     max_bar_date: date | None = None,
+    historical: bool = False,
 ) -> pd.DataFrame:
     """Attach daily technical features to the first ``max_rows`` candidates.
 
@@ -133,7 +134,11 @@ def enrich_daily_features(
             )
             if max_bar_date is not None:
                 hist = _truncate_daily_history_to_date(hist, max_bar_date=max_bar_date)
-            if daily_history_is_stale(hist, code=code):
+            if historical:
+                latest = _latest_daily_bar_date(hist)
+                if pd.isna(latest) or latest.date() != max_bar_date:
+                    raise ValueError("Missing historical session close")
+            elif daily_history_is_stale(hist, code=code):
                 hist = hist.copy()
                 hist.attrs["daily_stale"] = True
             features = compute_daily_features(hist)

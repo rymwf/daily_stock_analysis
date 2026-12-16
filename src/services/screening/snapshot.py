@@ -109,6 +109,7 @@ def fetch_snapshot_with_fallback(
             errors.append(f"{source}: {disabled_reason}")
             continue
         try:
+            requested_at = datetime.now(timezone.utc)
             df = fetch_cn_snapshot(source)
             if not df.empty:
                 missing = _missing_required_columns(df, required)
@@ -118,6 +119,7 @@ def fetch_snapshot_with_fallback(
                     _record_source_failure(source, error)
                     continue
                 df.attrs.setdefault("snapshot_source", source)
+                df.attrs["snapshot_requested_at"] = requested_at.isoformat()
                 df.attrs["source_errors"] = list(errors)
                 df.attrs["fallback_used"] = False
                 df.attrs["stale"] = False
@@ -489,6 +491,8 @@ def _write_last_good_snapshot(
             "row_count": int(len(df)),
             "columns": list(df.columns),
         }
+        if df.attrs.get("snapshot_requested_at"):
+            metadata["snapshot_requested_at"] = df.attrs["snapshot_requested_at"]
         if snapshot_meta:
             metadata["snapshot_meta"] = snapshot_meta
             for key in ("universe_source", "universe_hash", "requested_count", "as_of"):
@@ -637,6 +641,8 @@ def _read_last_good_snapshot(
     )
     if isinstance(metadata, dict):
         cached.attrs["last_good_created_at"] = str(payload.get("created_at", ""))
+        if metadata.get("snapshot_requested_at"):
+            cached.attrs["snapshot_requested_at"] = metadata["snapshot_requested_at"]
         raw_meta = metadata.get("snapshot_meta")
         if isinstance(raw_meta, dict):
             restored_meta = dict(raw_meta)
@@ -769,7 +775,8 @@ def _fetch_em_datacenter() -> pd.DataFrame:
             "p": str(page),
             "sty": "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,NEW_PRICE,"
                    "CHANGE_RATE,VOLUME_RATIO,DEAL_AMOUNT,TURNOVERRATE,"
-                   "PE9,PBNEWMRQ,TOTAL_MARKET_CAP,CIRCULATION_MARKET_CAP",
+                   "PE9,PBNEWMRQ,TOTAL_MARKET_CAP,CIRCULATION_MARKET_CAP,"
+                   "INDUSTRY,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,VOLUME",
             "filter": '(MARKET+in+("上交所主板","深交所主板","深交所创业板","上交所科创板","北交所"))',
             "source": "SELECT_SECURITIES",
             "client": "WEB",
@@ -797,6 +804,8 @@ def _fetch_em_datacenter() -> pd.DataFrame:
         raise RuntimeError("em_datacenter returned no data")
 
     df = pd.DataFrame(all_items)
+    if "VOLUME" in df:
+        df["volume"] = pd.to_numeric(df.pop("VOLUME"), errors="coerce") * 100
     return _normalize(df, source="em_datacenter")
 
 
@@ -874,7 +883,7 @@ def _fetch_tushare() -> pd.DataFrame:
     trade_date = _resolve_tushare_trade_date(pro)
     daily = pro.daily(
         trade_date=trade_date,
-        fields="ts_code,trade_date,close,pct_chg,amount",
+        fields="ts_code,trade_date,open,high,low,close,pre_close,pct_chg,vol,amount",
     )
     daily_basic = pro.daily_basic(
         trade_date=trade_date,
@@ -955,6 +964,8 @@ def _prepare_tushare_snapshot(
         if col in merged.columns:
             merged[col] = pd.to_numeric(merged[col], errors="coerce") * multiplier
 
+    if "vol" in merged:
+        merged["volume"] = pd.to_numeric(merged.pop("vol"), errors="coerce") * 100
     return _normalize(merged, source="tushare")
 
 
@@ -1013,6 +1024,10 @@ def _normalize(df: pd.DataFrame, source: str) -> pd.DataFrame:
         }
     elif source == "em_datacenter":
         standard_cols = {
+            "trade_date": ["MAX_TRADE_DATE"],
+            "open": ["OPEN_PRICE"],
+            "high": ["HIGH_PRICE"],
+            "low": ["LOW_PRICE"],
             "code": ["SECURITY_CODE"],
             "name": ["SECURITY_NAME_ABBR"],
             "price": ["NEW_PRICE"],

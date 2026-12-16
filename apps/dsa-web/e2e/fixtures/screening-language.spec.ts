@@ -29,6 +29,16 @@ test('switches language during a screening run and on its completed results', as
       json = finishRun ? {
         task_id: 'language-test', status: 'completed', progress: 100, result: {
           enabled: true, strategy: 'quality', market: 'cn', run_id: 'example-run', candidate_count: 1,
+          snapshot_meta: {
+            industry_limit: 2, industry_exposure: { known: 0, total: 1, largest_pct: 100, counts: { 未知: 1 } },
+          },
+          strategy_evidence: [{
+            mode: 'replay', stage: 'validation', start: '2025-01-02', end: '2025-12-31',
+            test_reserved: true, fill_pct: 95, inferred_limits: true, missing_sessions: 1,
+            horizon: { days: 5, samples: 11, dates: 8, coverage_pct: 90, mean_pct: -0.1, win_pct: 45, excess_pct: null, ci95_pct: null },
+            portfolio: { status: 'closed', return_pct: -0.5, max_drawdown_pct: -2 },
+            assumptions: { cost_bps: 11, slippage_bps: 5, industry_weight: 0.3 },
+          }],
           candidates: [{
             rank: 1, code: '600519', name: '贵州茅台', reason: '数据源提供的摘要',
             amount: 100_000_000, score: 85, risk_level: 'medium', factor_scores: { value: 86 }, raw: {},
@@ -54,10 +64,17 @@ test('switches language during a screening run and on its completed results', as
   await expect(page.getByRole('heading', { name: '选股结果' })).toBeVisible();
   await expect(page.getByText('历史摘要（来源未记录）：数据源提供的摘要', { exact: true })).toBeVisible();
   await expect(page.getByText('1.00 亿', { exact: true })).toBeVisible();
+  await expect(page.getByText(/行业已识别 0\/1/)).toBeVisible();
+  await expect(page.getByText(/确定性因子回放 · 验证段/)).toBeVisible();
+  await expect(page.getByText(/有效信号日不足/)).toBeVisible();
+  await page.getByText(/行业已识别/).scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath('stock-screening-zh.png'), animations: 'disabled' });
   await page.getByRole('button', { name: '切换界面语言' }).click();
   await expect(page.getByRole('heading', { name: 'Screening results' })).toBeVisible();
   await expect(page.getByText('100.00 M', { exact: true })).toBeVisible();
+  await expect(page.getByText(/Factor replay · Validation/)).toBeVisible();
+  await expect(page.getByText(/Insufficient signal dates/)).toBeVisible();
+  await expect(page.getByText('-0.10%')).toBeVisible();
   await expect(page.getByRole('cell', { name: '贵州茅台' })).toBeVisible();
   await expect(page.getByText('Historical summary (source not recorded): 数据源提供的摘要', { exact: true })).toBeVisible();
   expect(submissions).toBe(1);

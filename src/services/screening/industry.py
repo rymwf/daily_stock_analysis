@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
+from src.core.trading_calendar import get_market_now
 from src.services.screening.config import get_screening_env_value
 from src.services.screening.normalize import (
     normalize_code as _normalize_code,
@@ -20,6 +22,7 @@ from src.services.screening.normalize import (
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+logger = logging.getLogger(__name__)
 _AKSHARE_BOARD_CACHE_SCHEMA = "v1"
 _CACHE_DIR_UNSET = object()
 _NUMERIC_FIELDS = (
@@ -79,8 +82,12 @@ def enrich_industry_concepts(
             result[field] = ""
 
     mapping: dict[str, dict[str, object]] = {}
+    sources = []
+    if result["industry"].map(_safe_text).ne("").any():
+        sources.append(df.attrs.get("last_good_snapshot_source") or df.attrs.get("snapshot_source", "snapshot"))
     for path_like in map_files or []:
         file_mapping = load_industry_map(path_like)
+        sources.append("file")
         trend_mapping, trend_note = _load_companion_board_heat_trends(path_like)
         if trend_mapping:
             _apply_board_heat_trends(file_mapping, trend_mapping)
@@ -90,7 +97,19 @@ def enrich_industry_concepts(
             notes.append(trend_note)
 
     if provider and provider.lower() not in {"", "none", "off", "false"}:
-        if provider.lower() == "akshare":
+        if provider.lower() == "em_datacenter":
+            missing = result["industry"].map(_safe_text).eq("")
+            if (missing & ~result["code"].map(_normalize_code).isin(mapping)).any():
+                try:
+                    provider_mapping = _eastmoney_industries(_resolve_akshare_board_cache_dir(provider_cache_dir))
+                except Exception as exc:
+                    # This optional enrichment must not mask a usable price snapshot.
+                    notes.append(f"EastMoney industry lookup unavailable ({type(exc).__name__})")
+                else:
+                    _merge_mapping(mapping, provider_mapping)
+                    sources.append("em_datacenter")
+        elif provider.lower() == "akshare":
+            sources.append("akshare")
             provider_mapping, provider_notes = fetch_akshare_board_map(
                 max_boards=max_boards,
                 cache_dir=provider_cache_dir,
@@ -101,6 +120,7 @@ def enrich_industry_concepts(
         else:
             notes.append(f"industry provider skipped: unsupported provider={provider}")
 
+    result.attrs["industry_source"] = "+".join(sources) or "unknown"
     if not mapping:
         return result, notes
 
@@ -114,6 +134,30 @@ def enrich_industry_concepts(
         f"industry={filled_industry}, concepts={filled_concepts}, heat={filled_heat}"
     )
     return result, notes
+
+
+def _eastmoney_industries(cache_dir: Path | None) -> dict[str, dict[str, object]]:
+    """Only live requests use today's classification. Historical replay reads frozen rows."""
+    from src.services.screening.snapshot import _call_snapshot_wrapper, _fetch_em_datacenter
+
+    today = get_market_now("cn").date().isoformat()
+    path = cache_dir / f"eastmoney-{today}.csv" if cache_dir else None
+    if path and path.is_file():
+        return load_industry_map(path)
+
+    frame = _call_snapshot_wrapper(_fetch_em_datacenter, source="em_datacenter")
+    frame = frame[["code", "industry"]].dropna()
+    if frame.empty:
+        raise ValueError("Empty EastMoney industries")
+    if path:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(f".{time.time_ns()}.tmp")
+            frame.to_csv(temp, index=False)
+            temp.replace(path)
+        except OSError as exc:
+            logger.warning("Cannot cache EastMoney industry data: %s", type(exc).__name__)
+    return {_normalize_code(code): {"industry": label} for code, label in frame.itertuples(index=False, name=None)}
 
 
 def load_industry_map(path_like: str | Path) -> dict[str, dict[str, object]]:
@@ -150,7 +194,13 @@ def load_industry_map(path_like: str | Path) -> dict[str, dict[str, object]]:
         raise ValueError(f"Unsupported industry map format: {path}")
 
     mapping: dict[str, dict[str, object]] = {}
-    for row in rows:
+    today = get_market_now("cn").date()
+    for row in sorted(rows, key=lambda r: _safe_text(r.get("effective_from"))):
+        start, end = (_safe_text(row.get(k)) for k in ("effective_from", "effective_to"))
+        if (start and datetime.fromisoformat(start).date() > today) or (
+            end and datetime.fromisoformat(end).date() < today
+        ):
+            continue
         code = _normalize_code(row.get("code") or row.get("代码"))
         if not code or code == "000000":
             continue

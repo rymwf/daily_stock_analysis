@@ -232,6 +232,15 @@ export type ScreeningHotspotsResponse = {
 };
 
 export type ScreeningSnapshotMeta = {
+  industryLimit?: number | null;
+  industrySource?: string;
+  signalDate?: string;
+  industryExposure?: {
+    known: number;
+    total: number;
+    largestPct: number | null;
+    counts: Record<string, number>;
+  };
   market?: string;
   provider?: string;
   asOf?: string;
@@ -246,7 +255,36 @@ export type ScreeningSnapshotMeta = {
   staleAgeHours?: number | null;
 };
 
+export type ScreeningEvidence = {
+  mode: 'replay' | 'recorded';
+  stage: 'validation' | 'test' | 'exploratory';
+  strategyVersion?: string | null;
+  start: string;
+  end: string;
+  fillPct: number | null;
+  missingSessions: number;
+  inferredLimits: boolean;
+  testReserved: boolean;
+  horizon: {
+    days: number;
+    samples: number;
+    dates: number;
+    coveragePct: number | null;
+    winPct: number | null;
+    meanPct: number | null;
+    excessPct: number | null;
+    ci95Pct: number[] | null;
+  };
+  portfolio: {
+    status: string;
+    returnPct: number | null;
+    maxDrawdownPct?: number | null;
+  };
+  assumptions: { costBps: number; slippageBps: number; industryWeight: number };
+};
+
 export type ScreeningScreenResponse = {
+  strategyEvidence?: ScreeningEvidence[];
   effectiveFactorWeights?: Record<string, number>;
   enabled: boolean;
   candidates: ScreeningCandidate[];
